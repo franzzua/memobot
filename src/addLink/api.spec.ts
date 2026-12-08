@@ -5,6 +5,7 @@ import {IncomingMessage, ServerResponse} from "node:http";
 import {AddDeps, handleAddRequest, newAddToken, parseList} from "./api";
 
 const TOKEN = newAddToken();
+const ADMIN = "admin-secret-token";
 
 function setup() {
     const added: { chatId: string; word: string; details: string }[] = [];
@@ -14,19 +15,22 @@ function setup() {
         existing: async () => new Map(added.map((a, i) => [a.word.toLowerCase(), i + 1])),
         add: async (chatId, word, details) => { added.push({chatId, word, details}); return added.length; },
         notify: async (_chat, html) => notes.push(html),
+        chatExists: async id => id === "chat-1" || id === "-100 group",
+        adminToken: ADMIN,
     };
-    async function call(path: string, method: string, body?: any): Promise<{ status: number; body: any; headers: Record<string, any> }> {
+    const setAdmin = (t: string | undefined) => { deps.adminToken = t; };
+    async function call(path: string, method: string, body?: any, headers?: Record<string, string>): Promise<{ status: number; body: any; headers: Record<string, any> }> {
         const res = new ServerResponse(new IncomingMessage(new PassThrough() as any));
         const chunks: Buffer[] = [];
         const sink = new PassThrough();
         sink.on("data", c => chunks.push(c));
         res.assignSocket(sink as any);
-        await handleAddRequest({path, method, body}, res, deps);
+        await handleAddRequest({path, method, body, headers}, res, deps);
         const raw = Buffer.concat(chunks).toString();
         const text = raw.slice(raw.indexOf("\r\n\r\n") + 4);
         return {status: res.statusCode, body: text.startsWith("{") ? JSON.parse(text) : text, headers: res.getHeaders()};
     }
-    return {added, notes, call};
+    return {added, notes, call, setAdmin};
 }
 
 describe("add link", () => {
@@ -118,7 +122,7 @@ describe("add link", () => {
         const pre = await call(`/add/${TOKEN}`, "OPTIONS");
         expect(pre.status).toBe(204);
         expect(pre.headers["access-control-allow-origin"]).toBe("*");
-        expect(pre.headers["access-control-allow-headers"]).toBe("Content-Type");
+        expect(pre.headers["access-control-allow-headers"]).toBe("Content-Type, Authorization");
         const post = await call(`/add/${TOKEN}`, "POST", {words: [{word: "w", details: "d"}]});
         expect(post.headers["access-control-allow-origin"]).toBe("*");
     });
@@ -130,5 +134,25 @@ describe("add link", () => {
         expect((await call(`/add/${TOKEN}`, "POST", {list: big})).status).toBe(400);
         expect((await call(`/add/${TOKEN}`, "POST", {words: []})).status).toBe(400);
         expect(added).toEqual([]);
+    });
+
+    test("admin token adds to any chat by id; wrong, missing or unset token is refused", async () => {
+        const {call, added, notes, setAdmin} = setup();
+        const auth = {authorization: `Bearer ${ADMIN}`};
+        const words = {words: [{word: "bolster", details: "to support"}]};
+
+        const ok = await call(`/add/chat/${encodeURIComponent("-100 group")}`, "POST", words, auth);
+        expect(ok.status).toBe(200);
+        expect(ok.body.added).toEqual([{word: "bolster", number: 1}]);
+        expect(added[0].chatId).toBe("-100 group");
+        expect(notes[0]).toContain("Added to your list");
+
+        expect((await call(`/add/chat/chat-1`, "POST", words)).status).toBe(401);
+        expect((await call(`/add/chat/chat-1`, "POST", words, {authorization: "Bearer nope"})).status).toBe(401);
+        expect((await call(`/add/chat/nobody`, "POST", words, auth)).status).toBe(404);
+        expect((await call(`/add/chat/chat-1`, "GET", undefined, auth)).status).toBe(404);
+        setAdmin(undefined);
+        expect((await call(`/add/chat/chat-1`, "POST", words, auth)).status).toBe(401);
+        expect(added).toHaveLength(1);
     });
 });

@@ -34,7 +34,7 @@ async function initApp() {
         method: ['GET', 'POST', 'OPTIONS'],
         url: ADD_PATH + '/*',
         handler: async (req: any, res: any) => {
-            await handleAddRequest({path: req.url.split('?')[0], method: req.method, body: req.body}, res.raw, addDeps);
+            await handleAddRequest({path: req.url.split('?')[0], method: req.method, body: req.body, headers: req.headers}, res.raw, addDeps);
         },
     });
     app.all('/*', (req, res) => {

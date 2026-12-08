@@ -64,6 +64,8 @@ export const addDeps: AddDeps = {
         const chat = await resolve(PrismaClient).chat.findUnique({where: {id: chatId}, select: {userId: true}});
         return resolve(MemoBot).addMessage(word, details, chatId, chat!.userId);
     },
+    chatExists: async chatId => !!await resolve(PrismaClient).chat.findUnique({where: {id: chatId}, select: {id: true}}),
+    get adminToken() { return process.env.ADD_ADMIN_TOKEN; },
     notify: async (chatId, html) => (await (tgLoad ??= initTelegram())).messenger.send(chatId, html, {}),
 };
 
@@ -72,7 +74,7 @@ export const telegram = baseFunction('telegram', async (req, res) => {
         return handleAdminRequest(req, res);
     }
     if (req && res && isAddRequest(req.path)) {
-        return handleAddRequest(req, res, addDeps);
+        return handleAddRequest({path: req.path, method: req.method, body: req.body, headers: (req as any).headers}, res, addDeps);
     }
     if (req && res && isDuelRequest(req.path)) {
         return handleDuelRequest(req, res, getDuelDeps());

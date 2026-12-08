@@ -108,3 +108,22 @@ model Duel {
   @@index([player0, updatedAt])
   @@index([player1, updatedAt])
 }
+
+// Voice, image, example and quiz for a chat's own words (memo messages), made from the
+// admin page. Kept out of Message so scheduler reads never load the blobs. `word` is the
+// text they were made for; message ids can be reused after /wipe, so a mismatch means
+// "not generated".
+model ChatWordAsset {
+  chatId        String
+  messageId     String
+  word          String
+  type          String?
+  transcription String?
+  example       String?
+  voice         Bytes?
+  image         Bytes?
+  satQuiz       Json?
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@id([chatId, messageId])
+}

@@ -1,5 +1,5 @@
 import type {ServerResponse} from "node:http";
-import {randomBytes} from "node:crypto";
+import {randomBytes, timingSafeEqual} from "node:crypto";
 import process from "node:process";
 import {addPage} from "./page";
 
@@ -14,6 +14,9 @@ import {addPage} from "./page";
 // Words already in the chat's list come back as duplicates, so a repeated tap is harmless.
 // The token is the only credential: anyone with the link can add words (not read or delete
 // them), CORS is open so browser apps can call it, and /link reset replaces the token.
+//
+// Admin: POST /add/chat/<chatId> with "Authorization: Bearer <ADD_ADMIN_TOKEN>" and the same
+// JSON adds words to any chat. Unset ADD_ADMIN_TOKEN turns this off.
 export const ADD_PATH = '/add';
 export const MAX_WORD = 100;
 export const MAX_DETAILS = 1000;
@@ -28,8 +31,12 @@ export type AddDeps = {
     add(chatId: string, word: string, details: string): Promise<number>;
     /** Tells the chat words arrived through the link. Failures are ignored. */
     notify(chatId: string, html: string): Promise<unknown>;
+    /** Whether a chat with this id exists (admin route). */
+    chatExists(chatId: string): Promise<boolean>;
+    /** Bearer token for the admin route; empty or missing disables it. */
+    adminToken?: string;
 };
-type Req = { path: string; method: string; body?: any };
+type Req = { path: string; method: string; body?: any; headers?: Record<string, string | string[] | undefined> };
 type Entry = { word: string; details: string };
 type Skipped = { input: string; reason: string };
 
@@ -45,9 +52,21 @@ const escapeHtml = (s: string) => s.replace(/[&<>]/g, c => ({'&': '&amp;', '<': 
 const CORS = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '86400',
 };
+
+const ADMIN_PREFIX = 'chat/';
+
+function isAdmin(req: Req, expected: string | undefined): boolean {
+    if (!expected) return false;
+    const header = req.headers?.authorization ?? req.headers?.Authorization;
+    const given = Array.isArray(header) ? header[0] : header;
+    const m = given?.match(/^Bearer\s+(.+)$/i);
+    if (!m) return false;
+    const a = Buffer.from(m[1].trim()), b = Buffer.from(expected);
+    return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export async function handleAddRequest(req: Req, res: ServerResponse, deps: AddDeps): Promise<void> {
     const token = req.path.split('?')[0].slice(ADD_PATH.length + 1).replace(/\/$/, '');
@@ -59,12 +78,24 @@ export async function handleAddRequest(req: Req, res: ServerResponse, deps: AddD
             res.end();
             return;
         }
-        const chatId = /^[A-Za-z0-9_-]{16,64}$/.test(token) ? await deps.chatByToken(token) : null;
-        if (method === 'GET') {
-            return send(res, chatId ? 200 : 404, 'text/html; charset=utf-8', addPage(!!chatId));
+        let chatId: string | null;
+        let via: string;
+        if (token.startsWith(ADMIN_PREFIX)) {
+            if (method !== 'POST') return sendJson(res, {error: 'Not found'}, 404);
+            if (!isAdmin(req, deps.adminToken)) return sendJson(res, {error: 'Unauthorized'}, 401);
+            const id = decodeURIComponent(token.slice(ADMIN_PREFIX.length));
+            if (!id || !await deps.chatExists(id)) return sendJson(res, {error: 'No such chat.'}, 404);
+            chatId = id;
+            via = 'to your list';
+        } else {
+            chatId = /^[A-Za-z0-9_-]{16,64}$/.test(token) ? await deps.chatByToken(token) : null;
+            via = 'via your link';
+            if (method === 'GET') {
+                return send(res, chatId ? 200 : 404, 'text/html; charset=utf-8', addPage(!!chatId));
+            }
+            if (method !== 'POST') return sendJson(res, {error: 'Not found'}, 404);
+            if (!chatId) return sendJson(res, {error: 'This link is no longer valid.'}, 404);
         }
-        if (method !== 'POST') return sendJson(res, {error: 'Not found'}, 404);
-        if (!chatId) return sendJson(res, {error: 'This link is no longer valid.'}, 404);
 
         const body = parseBody(req.body);
         let entries: Entry[], skipped: Skipped[];
@@ -82,7 +113,7 @@ export async function handleAddRequest(req: Req, res: ServerResponse, deps: AddD
             return sendJson(res, {error: `Up to ${MAX_LIST} words at a time — this request has ${entries.length}.`}, 400);
         if (!entries.length)
             return sendJson(res, {error: 'No words found. Each word needs a meaning.', skipped}, 400);
-        return sendJson(res, {...await addEntries(chatId, entries, deps), skipped});
+        return sendJson(res, {...await addEntries(chatId, entries, deps, via), skipped});
     } catch (err) {
         console.error('add link error:', err);
         if (!res.headersSent) sendJson(res, {error: 'Something went wrong. Try again.'}, 500);
@@ -137,7 +168,7 @@ export function parseList(text: string): { entries: Entry[]; skipped: Skipped[] 
     return {entries, skipped};
 }
 
-async function addEntries(chatId: string, entries: Entry[], deps: AddDeps) {
+async function addEntries(chatId: string, entries: Entry[], deps: AddDeps, via: string) {
     const known = await deps.existing(chatId);
     const added: { word: string; number: number; details: string }[] = [];
     const duplicates: { word: string; number: number }[] = [];
@@ -156,8 +187,8 @@ async function addEntries(chatId: string, entries: Entry[], deps: AddDeps) {
     if (added.length) {
         const first = added[0].number, last = added.at(-1)!.number;
         const html = added.length === 1
-            ? `➕ Added via your link: <b>${escapeHtml(added[0].word)}</b> (#${first})\n${added[0].details}`
-            : `➕ Added ${added.length} words via your link (#${first}–${last}): ` +
+            ? `➕ Added ${via}: <b>${escapeHtml(added[0].word)}</b> (#${first})\n${added[0].details}`
+            : `➕ Added ${added.length} words ${via} (#${first}–${last}): ` +
               added.slice(0, 20).map(a => `<b>${escapeHtml(a.word)}</b>`).join(', ') +
               (added.length > 20 ? ` and ${added.length - 20} more` : '');
         await deps.notify(chatId, html).catch(err => console.error('add link notify failed:', err));

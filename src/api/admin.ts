@@ -12,6 +12,7 @@ import {pickSimilarDistractors} from "../services/distractor-picker";
 import {SrsPlanner} from "../services/srs-planner";
 import {TaskScheduler} from "../db/task.scheduler";
 import type {ServerResponse} from "node:http";
+import {chatWordAssets, globalWordAssets, type WordAssetStore} from "./word-assets";
 
 export const ADMIN_PATH = '/very-strong-and-secure-html-page-bh-90210';
 
@@ -67,46 +68,25 @@ export async function handleAdminRequest(req: Req, res: Res): Promise<void> {
             return sendJson(res, await deleteWord(deleteMatch[1]));
         }
 
-        // GET /api/words/:id/image
-        const imageMatch = apiPath.match(/^\/words\/([^/]+)\/image$/);
-        if (method === 'GET' && imageMatch) {
-            return await getWordImage(res, imageMatch[1]);
-        }
-
-        // GET /api/words/:id/flashcard
-        const flashcardMatch = apiPath.match(/^\/words\/([^/]+)\/flashcard$/);
-        if (method === 'GET' && flashcardMatch) {
-            return await getWordFlashcard(res, flashcardMatch[1]);
-        }
-
-        // GET /api/words/:id/voice
-        const voiceMatch = apiPath.match(/^\/words\/([^/]+)\/voice$/);
-        if (method === 'GET' && voiceMatch) {
-            return await getWordVoice(res, voiceMatch[1]);
-        }
-
-        // POST /api/words/:id/regenerate/voice
-        const regenVoiceMatch = apiPath.match(/^\/words\/([^/]+)\/regenerate\/voice$/);
-        if (method === 'POST' && regenVoiceMatch) {
-            return sendJson(res, await regenerateVoice(regenVoiceMatch[1]));
-        }
-
-        // POST /api/words/:id/regenerate/example
-        const regenExampleMatch = apiPath.match(/^\/words\/([^/]+)\/regenerate\/example$/);
-        if (method === 'POST' && regenExampleMatch) {
-            return sendJson(res, await regenerateExample(regenExampleMatch[1]));
-        }
-
-        // POST /api/words/:id/regenerate/image
-        const regenImageMatch = apiPath.match(/^\/words\/([^/]+)\/regenerate\/image$/);
-        if (method === 'POST' && regenImageMatch) {
-            return sendJson(res, await regenerateImage(regenImageMatch[1]));
-        }
-
-        // POST /api/words/:id/regenerate/satquiz
-        const regenSatQuizMatch = apiPath.match(/^\/words\/([^/]+)\/regenerate\/satquiz$/);
-        if (method === 'POST' && regenSatQuizMatch) {
-            return sendJson(res, await regenerateSatQuiz(regenSatQuizMatch[1]));
+        // Word assets, for a global word (/words/:id/...) or a chat's own word
+        // (/chats/:chatId/words/:messageId/...): GET image|flashcard|voice,
+        // POST regenerate/voice|example|image|satquiz.
+        const assetMatch = apiPath.match(/^(?:\/chats\/([^/]+))?\/words\/([^/]+)\/(image|flashcard|voice|regenerate\/(?:voice|example|image|satquiz))$/);
+        if (assetMatch) {
+            const store = assetMatch[1] ? chatWordAssets(decodeURIComponent(assetMatch[1])) : globalWordAssets;
+            const id = decodeURIComponent(assetMatch[2]);
+            const action = assetMatch[3];
+            if (method === 'GET') {
+                if (action === 'image') return await getWordImage(res, store, id);
+                if (action === 'flashcard') return await getWordFlashcard(res, store, id);
+                if (action === 'voice') return await getWordVoice(res, store, id);
+            }
+            if (method === 'POST') {
+                if (action === 'regenerate/voice') return sendJson(res, await regenerateVoice(store, id));
+                if (action === 'regenerate/example') return sendJson(res, await regenerateExample(store, id));
+                if (action === 'regenerate/image') return sendJson(res, await regenerateImage(store, id));
+                if (action === 'regenerate/satquiz') return sendJson(res, await regenerateSatQuiz(store, id));
+            }
         }
 
         // GET /api/chats
@@ -287,19 +267,17 @@ async function deleteWord(id: string) {
     return {ok: true, word: word.word, chatsUpdated: chats.length, removedMessages, warning};
 }
 
-async function getWordImage(res: Res, id: string) {
-    const prisma = resolve(PrismaClient);
-    const word = await prisma.word.findUnique({where: {id}, select: {image: true}});
-    if (word?.image) {
-        return sendBuffer(res, Buffer.from(word.image), 'image/png');
+async function getWordImage(res: Res, store: WordAssetStore, id: string) {
+    const image = await store.blob(id, 'image');
+    if (image) {
+        return sendBuffer(res, image, 'image/png');
     }
     res.writeHead(404, {'Content-Type': 'application/json'});
     res.end(JSON.stringify({error: 'no image'}));
 }
 
-async function getWordFlashcard(res: Res, id: string) {
-    const prisma = resolve(PrismaClient);
-    const word = await prisma.word.findUnique({where: {id}, select: {word: true, description: true}});
+async function getWordFlashcard(res: Res, store: WordAssetStore, id: string) {
+    const word = await store.text(id);
     if (!word) {
         res.writeHead(404, {'Content-Type': 'application/json'});
         res.end(JSON.stringify({error: 'not found'}));
@@ -310,20 +288,17 @@ async function getWordFlashcard(res: Res, id: string) {
     sendBuffer(res, buf instanceof Buffer ? buf : Buffer.from(buf), 'image/png');
 }
 
-async function getWordVoice(res: Res, id: string) {
-    const prisma = resolve(PrismaClient);
-    const word = await prisma.word.findUnique({where: {id}, select: {voice: true}});
-    if (word?.voice) {
-        return sendBuffer(res, Buffer.from(word.voice), 'audio/ogg');
+async function getWordVoice(res: Res, store: WordAssetStore, id: string) {
+    const voice = await store.blob(id, 'voice');
+    if (voice) {
+        return sendBuffer(res, voice, 'audio/ogg');
     }
     res.writeHead(404, {'Content-Type': 'application/json'});
     res.end(JSON.stringify({error: 'no voice'}));
 }
 
-async function regenerateVoice(id: string) {
-    const wordsDb = resolve(WordsDatabase);
-    const prisma = resolve(PrismaClient);
-    const word = await prisma.word.findUnique({where: {id}, select: {word: true, description: true, transcription: true, example: true}});
+async function regenerateVoice(store: WordAssetStore, id: string) {
+    const word = await store.text(id);
     if (!word) return {error: 'not found'};
     const tts = resolve(TextToSpeech);
     const ai = resolve(AiModel);
@@ -331,56 +306,60 @@ async function regenerateVoice(id: string) {
     if (!transcription) {
         const ipa = await ai.prompt(transcriptionPrompt(word.word));
         transcription = (ipa ?? '').trim();
-        if (transcription) await wordsDb.setTranscription(id, transcription);
+        if (transcription) await store.set(id, {transcription});
     }
     let example = word.example?.trim();
     if (!example) {
         const sentence = await ai.prompt(examplePrompt(word.word, word.description));
         example = (sentence ?? '').trim();
-        if (example) await wordsDb.setExample(id, example);
+        if (example) await store.set(id, {example});
     }
     const audio = await tts.getStream(word.word, 'ogg_opus', transcription || undefined, example || undefined);
-    await wordsDb.setVoice(id, audio);
+    await store.set(id, {voice: audio});
     return {ok: true, transcription};
 }
 
-async function regenerateExample(id: string) {
-    const wordsDb = resolve(WordsDatabase);
-    const prisma = resolve(PrismaClient);
-    const word = await prisma.word.findUnique({where: {id}, select: {word: true, description: true}});
+async function regenerateExample(store: WordAssetStore, id: string) {
+    const word = await store.text(id);
     if (!word) return {error: 'not found'};
     const ai = resolve(AiModel);
     const sentence = await ai.prompt(examplePrompt(word.word, word.description));
     const example = (sentence ?? '').trim();
-    if (example) await wordsDb.setExample(id, example);
+    if (example) await store.set(id, {example});
     return {ok: true, example};
 }
 
-async function regenerateImage(id: string) {
-    const wordsDb = resolve(WordsDatabase);
-    const prisma = resolve(PrismaClient);
-    const word = await prisma.word.findUnique({where: {id}, select: {word: true, description: true, example: true}});
+async function regenerateImage(store: WordAssetStore, id: string) {
+    const word = await store.text(id);
     if (!word) return {error: 'not found'};
     const ai = resolve(AiModel);
     let example = word.example?.trim();
     if (!example) {
         const sentence = await ai.prompt(examplePrompt(word.word, word.description));
         example = (sentence ?? '').trim();
-        if (example) await wordsDb.setExample(id, example);
+        if (example) await store.set(id, {example});
     }
     const imagen = resolve(Imagen);
     const image = await imagen.generate(imagePrompt(example));
     if (image) {
-        await wordsDb.setImage(id, image);
+        await store.set(id, {image});
         return {ok: true};
     }
     return {error: 'image generation failed'};
 }
 
-async function regenerateSatQuiz(id: string) {
+async function regenerateSatQuiz(store: WordAssetStore, id: string) {
     const prisma = resolve(PrismaClient);
-    const target = await prisma.word.findUnique({where: {id}, select: {id: true, word: true, description: true, type: true, embedding: true}});
+    const target = await store.text(id);
     if (!target) return {error: 'not found'};
+    // A chat's own word has no part of speech yet; distractors should share it.
+    if (store.kind === 'chat' && !target.type) {
+        const type = await detectPos(target.word, target.description ?? '');
+        if (type) {
+            target.type = type;
+            await store.set(id, {type});
+        }
+    }
 
     // No chat context here, so use the same POS/embedding-similarity strategy as
     // pickDistractorWords directly; falls back to a random same-POS pick when
@@ -404,7 +383,7 @@ async function regenerateSatQuiz(id: string) {
     if (distractors.length < 3) return {error: 'not enough words to build a quiz'};
     const quiz = await generateSatQuiz(target as Word, distractors);
     if (!quiz) return {error: 'quiz generation failed'};
-    await resolve(WordsDatabase).setSatQuiz(id, quiz);
+    await store.set(id, {satQuiz: quiz});
     return {ok: true, satQuiz: quiz};
 }
 
@@ -485,13 +464,24 @@ async function getChatWords(chatId: string, query: Record<string, string>) {
         }),
         prisma.message.count({where}),
     ]);
+    // Asset flags without loading the blobs; a row made for another word (reused id) doesn't count.
+    type AssetRow = {messageId: string; word: string; hv: boolean; hi: boolean; transcription: string | null; example: string | null; satQuiz: unknown};
+    const assets = await prisma.$queryRaw`
+        SELECT "messageId", word, voice IS NOT NULL as hv, image IS NOT NULL as hi, transcription, example, "satQuiz"
+        FROM "ChatWordAsset" WHERE "chatId" = ${chatId} AND "messageId" = ANY(${words.map(w => w.id)})
+    ` as AssetRow[];
+    const assetMap = new Map(assets.map(a => [a.messageId, a]));
     return {
         words: words.map(w => {
             let steps = 0;
             try { steps = JSON.parse(w.dates).length; } catch {}
+            const a = assetMap.get(w.id);
+            const fresh = a && a.word === w.content ? a : undefined;
             return {
                 id: w.id, number: w.number, word: w.content, description: w.details,
                 createdAt: w.createdAt, next: w.next, sent: w.invokeCounter, steps,
+                hasVoice: fresh?.hv ?? false, hasImage: fresh?.hi ?? false,
+                transcription: fresh?.transcription ?? null, example: fresh?.example ?? null, satQuiz: fresh?.satQuiz ?? null,
             };
         }),
         total,
@@ -895,34 +885,40 @@ function renderPager(pages) {
 
 function goPage(p) { currentPage = p; loadWords(); }
 
-function createCard(w) {
+// opts (chat words): base = API path of the word's assets, title/desc/badges override the
+// header, removable = false hides "Remove word" (that one deletes from the dictionary).
+function createCard(w, opts) {
+  opts = opts || {};
+  const base = opts.base || '/words';
+  const src = API + base + '/' + encodeURIComponent(w.id);
+  const btnData = 'data-id="' + esc(w.id) + '" data-base="' + esc(base) + '"';
   const card = document.createElement('div');
   card.className = 'word-card';
   card.id = 'card-' + w.id;
 
-  const badges =
-    (w.level ? '<span class="badge badge-level">' + esc(w.level) + '</span>' : '') +
-    (w.type ? '<span class="badge badge-type">' + esc(w.type) + '</span>' : '') +
+  const badges = (opts.badges || '') +
+    (opts.badges !== undefined ? '' : (w.level ? '<span class="badge badge-level">' + esc(w.level) + '</span>' : '') +
+    (w.type ? '<span class="badge badge-type">' + esc(w.type) + '</span>' : '')) +
     '<span class="badge badge-cache ' + (w.hasVoice ? 'yes' : '') + '" data-cache="voice">voice: ' + (w.hasVoice ? 'yes' : 'no') + '</span>' +
     '<span class="badge badge-cache ' + (w.hasImage ? 'yes' : '') + '" data-cache="image">image: ' + (w.hasImage ? 'yes' : 'no') + '</span>' +
     '<span class="badge badge-cache ' + (w.satQuiz ? 'yes' : '') + '" data-cache="quiz">quiz: ' + (w.satQuiz ? 'yes' : 'no') + '</span>';
 
   card.innerHTML =
     '<div class="card-header" onclick="toggleCard(this)">' +
-      '<span class="word-title">' + esc(w.word) + '</span>' +
-      '<span class="word-desc">' + esc(w.description || '') + '</span>' +
+      '<span class="word-title">' + esc(opts.title !== undefined ? opts.title : w.word) + '</span>' +
+      '<span class="word-desc">' + esc(opts.desc !== undefined ? opts.desc : (w.description || '')) + '</span>' +
       '<div class="word-meta">' + badges + '</div>' +
     '</div>' +
     '<div class="card-body">' +
       '<div class="card-images">' +
         '<div>' +
           '<div class="img-label">Flashcard</div>' +
-          '<img data-src="' + API + '/words/' + w.id + '/flashcard" alt="flashcard" onclick="event.stopPropagation(); openLightbox(this.src)" />' +
+          '<img data-src="' + src + '/flashcard" alt="flashcard" onclick="event.stopPropagation(); openLightbox(this.src)" />' +
         '</div>' +
         '<div id="imagen-' + w.id + '">' +
           '<div class="img-label">AI Image</div>' +
           (w.hasImage
-            ? '<img data-src="' + API + '/words/' + w.id + '/image" alt="ai image" onclick="event.stopPropagation(); openLightbox(this.src)" />'
+            ? '<img data-src="' + src + '/image" alt="ai image" onclick="event.stopPropagation(); openLightbox(this.src)" />'
             : '<div style="color:#555;font-size:0.85em">Not generated</div>') +
         '</div>' +
       '</div>' +
@@ -931,10 +927,10 @@ function createCard(w) {
           '<h3>Voice &amp; Transcription</h3>' +
           '<div class="asset-content" id="voice-' + w.id + '">' +
             (w.transcription ? '<div style="color:#999;margin-bottom:4px">' + esc(w.transcription) + '</div>' : '') +
-            (w.hasVoice ? '<audio controls preload="none" src="' + API + '/words/' + w.id + '/voice"></audio>' : '<span style="color:#555">Not generated</span>') +
+            (w.hasVoice ? '<audio controls preload="none" src="' + src + '/voice"></audio>' : '<span style="color:#555">Not generated</span>') +
           '</div>' +
           '<div class="actions">' +
-            '<button class="btn" data-id="' + w.id + '" onclick="regenVoice(event)"><span class="spinner"></span>Regenerate Voice</button>' +
+            '<button class="btn" ' + btnData + ' onclick="regenVoice(event)"><span class="spinner"></span>Regenerate Voice</button>' +
           '</div>' +
         '</div>' +
         '<div class="asset-section">' +
@@ -943,7 +939,7 @@ function createCard(w) {
             (w.example ? '<p>' + esc(w.example) + '</p>' : '<span style="color:#555">Not generated</span>') +
           '</div>' +
           '<div class="actions">' +
-            '<button class="btn" data-id="' + w.id + '" onclick="regenExample(event)"><span class="spinner"></span>Regenerate Example</button>' +
+            '<button class="btn" ' + btnData + ' onclick="regenExample(event)"><span class="spinner"></span>Regenerate Example</button>' +
           '</div>' +
         '</div>' +
         '<div class="asset-section">' +
@@ -952,23 +948,24 @@ function createCard(w) {
             renderSatQuiz(w.satQuiz) +
           '</div>' +
           '<div class="actions">' +
-            '<button class="btn" data-id="' + w.id + '" onclick="regenSatQuiz(event)"><span class="spinner"></span>Regenerate SAT Quiz</button>' +
+            '<button class="btn" ' + btnData + ' onclick="regenSatQuiz(event)"><span class="spinner"></span>Regenerate SAT Quiz</button>' +
           '</div>' +
         '</div>' +
         '<div class="asset-section">' +
           '<h3>AI Image</h3>' +
           '<div class="actions">' +
-            '<button class="btn" data-id="' + w.id + '" onclick="regenImage(event)"><span class="spinner"></span>Regenerate Image</button>' +
+            '<button class="btn" ' + btnData + ' onclick="regenImage(event)"><span class="spinner"></span>Regenerate Image</button>' +
           '</div>' +
           '<div id="imagen-status-' + w.id + '"></div>' +
         '</div>' +
+        (opts.removable === false ? '' :
         '<div class="asset-section">' +
           '<h3>Remove</h3>' +
           '<div class="actions" id="remove-' + w.id + '">' +
             '<button class="btn btn-danger" data-id="' + w.id + '" onclick="askRemoveWord(event)">Remove word</button>' +
           '</div>' +
           '<div id="remove-status-' + w.id + '"></div>' +
-        '</div>' +
+        '</div>') +
       '</div>' +
     '</div>';
   return card;
@@ -1003,13 +1000,14 @@ async function regenVoice(e) {
   e.stopPropagation();
   const btn = e.currentTarget;
   const id = btn.dataset.id;
+  const src = API + btn.dataset.base + '/' + encodeURIComponent(id);
   setLoading(btn, true);
   const el = document.getElementById('voice-' + id);
   try {
-    const data = await api('/words/' + id + '/regenerate/voice', {method: 'POST'});
+    const data = await api(btn.dataset.base + '/' + encodeURIComponent(id) + '/regenerate/voice', {method: 'POST'});
     el.innerHTML =
       (data.transcription ? '<div style="color:#999;margin-bottom:4px">' + esc(data.transcription) + '</div>' : '') +
-      '<audio controls src="' + API + '/words/' + id + '/voice?' + Date.now() + '"></audio>';
+      '<audio controls src="' + src + '/voice?' + Date.now() + '"></audio>';
     updateBadge(id, 'voice', true);
   } catch (err) {
     el.innerHTML += '<div class="error">Failed: ' + esc(err.message) + '</div>';
@@ -1021,10 +1019,11 @@ async function regenExample(e) {
   e.stopPropagation();
   const btn = e.currentTarget;
   const id = btn.dataset.id;
+  const src = API + btn.dataset.base + '/' + encodeURIComponent(id);
   setLoading(btn, true);
   const el = document.getElementById('example-' + id);
   try {
-    const data = await api('/words/' + id + '/regenerate/example', {method: 'POST'});
+    const data = await api(btn.dataset.base + '/' + encodeURIComponent(id) + '/regenerate/example', {method: 'POST'});
     el.innerHTML = '<p>' + esc(data.example || 'No example generated') + '</p>';
   } catch (err) {
     el.innerHTML += '<div class="error">Failed: ' + esc(err.message) + '</div>';
@@ -1036,13 +1035,14 @@ async function regenImage(e) {
   e.stopPropagation();
   const btn = e.currentTarget;
   const id = btn.dataset.id;
+  const src = API + btn.dataset.base + '/' + encodeURIComponent(id);
   setLoading(btn, true);
   const status = document.getElementById('imagen-status-' + id);
   try {
-    const data = await api('/words/' + id + '/regenerate/image', {method: 'POST'});
+    const data = await api(btn.dataset.base + '/' + encodeURIComponent(id) + '/regenerate/image', {method: 'POST'});
     if (data.ok) {
       const imgEl = document.getElementById('imagen-' + id);
-      imgEl.innerHTML = '<div class="img-label">AI Image</div><img src="' + API + '/words/' + id + '/image?' + Date.now() + '" alt="ai image" onclick="event.stopPropagation(); openLightbox(this.src)" />';
+      imgEl.innerHTML = '<div class="img-label">AI Image</div><img src="' + src + '/image?' + Date.now() + '" alt="ai image" onclick="event.stopPropagation(); openLightbox(this.src)" />';
       status.innerHTML = '<div class="success">Image regenerated</div>';
       updateBadge(id, 'image', true);
     } else {
@@ -1058,10 +1058,11 @@ async function regenSatQuiz(e) {
   e.stopPropagation();
   const btn = e.currentTarget;
   const id = btn.dataset.id;
+  const src = API + btn.dataset.base + '/' + encodeURIComponent(id);
   setLoading(btn, true);
   const el = document.getElementById('satquiz-' + id);
   try {
-    const data = await api('/words/' + id + '/regenerate/satquiz', {method: 'POST'});
+    const data = await api(btn.dataset.base + '/' + encodeURIComponent(id) + '/regenerate/satquiz', {method: 'POST'});
     if (data.satQuiz) {
       el.innerHTML = renderSatQuiz(data.satQuiz);
       updateBadge(id, 'quiz', true);
@@ -1350,8 +1351,6 @@ async function loadChatWords() {
 }
 
 function createChatWordCard(w) {
-  const card = document.createElement('div');
-  card.className = 'word-card';
   const done = w.steps && w.sent >= w.steps;
   const badges =
     '<span class="badge badge-level">#' + w.number + '</span>' +
@@ -1359,13 +1358,13 @@ function createChatWordCard(w) {
     '<span class="badge badge-cache ' + (w.sent ? 'yes' : '') + '">sent: ' + w.sent + (w.steps ? '/' + w.steps : '') + '</span>' +
     (done ? '<span class="badge badge-cache yes">done</span>'
           : w.next ? '<span class="badge badge-cache">next: ' + esc(fmtDate(w.next)) + '</span>' : '');
-  card.innerHTML =
-    '<div class="card-header">' +
-      '<span class="word-title">' + esc(unentity(w.word)) + '</span>' +
-      '<span class="word-desc">' + esc(unentity(w.description)) + '</span>' +
-      '<div class="word-meta">' + badges + '</div>' +
-    '</div>';
-  return card;
+  return createCard(w, {
+    base: '/chats/' + encodeURIComponent(currentChatId) + '/words',
+    title: unentity(w.word),
+    desc: unentity(w.description),
+    badges: badges,
+    removable: false,
+  });
 }
 
 function renderChatWordPager(pages) {
