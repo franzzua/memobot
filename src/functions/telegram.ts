@@ -1,4 +1,4 @@
-import {di} from "@cmmn/core";
+import {di, resolve} from "@cmmn/core";
 import {TelegrafApi} from "../api/telegraf.api";
 import {baseFunction} from "./base";
 import {Messenger} from "../messengers/messenger";
@@ -13,6 +13,8 @@ import {TaskScheduler} from "../db/task.scheduler";
 import {DuelDeps, handleDuelRequest, isDuelRequest, Notifier} from "../duel/api";
 import {duelDeps, openGameButton} from "../duel/wiring";
 import {TelegramMessenger} from "../messengers/tg/telegram.messenger";
+import {AddDeps, handleAddRequest, isAddRequest} from "../addLink/api";
+import {MemoBot} from "../bot/bot";
 
 let tgLoad: Promise<TelegrafApi>;
 di.factory(PrismaClient, prismaFactory)
@@ -49,9 +51,28 @@ const duelNotifier: Notifier = {
 let duel: DuelDeps | undefined;
 export const getDuelDeps = () => duel ??= duelDeps(duelNotifier);
 
+// Public "add words" link (/link).
+export const addDeps: AddDeps = {
+    chatByToken: token => resolve(PrismaStorage).getChatByAddToken(token),
+    existing: async chatId => {
+        const rows = await resolve(PrismaClient).message.findMany({
+            where: {chatId, kind: 'memo', deleted: false}, select: {content: true, number: true},
+        });
+        return new Map(rows.map(r => [r.content.trim().toLowerCase(), r.number]));
+    },
+    add: async (chatId, word, details) => {
+        const chat = await resolve(PrismaClient).chat.findUnique({where: {id: chatId}, select: {userId: true}});
+        return resolve(MemoBot).addMessage(word, details, chatId, chat!.userId);
+    },
+    notify: async (chatId, html) => (await (tgLoad ??= initTelegram())).messenger.send(chatId, html, {}),
+};
+
 export const telegram = baseFunction('telegram', async (req, res) => {
     if (req && res && isAdminRequest(req.path)) {
         return handleAdminRequest(req, res);
+    }
+    if (req && res && isAddRequest(req.path)) {
+        return handleAddRequest(req, res, addDeps);
     }
     if (req && res && isDuelRequest(req.path)) {
         return handleDuelRequest(req, res, getDuelDeps());

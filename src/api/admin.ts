@@ -123,6 +123,15 @@ export async function handleAdminRequest(req: Req, res: Res): Promise<void> {
             return sendJson(res, await getChatTimetable(decodeURIComponent(timetableMatch[1])));
         }
 
+        // GET /api/chats/:chatId/words — the chat's own words (/new and the add-words link)
+        const chatWordsMatch = apiPath.match(/^\/chats\/([^/]+)\/words$/);
+        if (method === 'GET' && chatWordsMatch) {
+            const query = typeof req.query === 'string'
+                ? Object.fromEntries(new URLSearchParams(req.query).entries())
+                : (req.query ?? {});
+            return sendJson(res, await getChatWords(decodeURIComponent(chatWordsMatch[1]), query));
+        }
+
         res.writeHead(404, {'Content-Type': 'application/json'});
         res.end(JSON.stringify({error: 'not found'}));
     } catch (err: any) {
@@ -431,6 +440,12 @@ async function getChats(query: Record<string, string>) {
         _count: {_all: true},
     });
     const introducedMap = new Map(introduced.map(r => [r.chatId, r._count._all]));
+    const own = await prisma.message.groupBy({
+        by: ['chatId'],
+        where: {chatId: {in: chats.map(c => c.id)}, kind: 'memo', deleted: false},
+        _count: {_all: true},
+    });
+    const ownMap = new Map(own.map(r => [r.chatId, r._count._all]));
     return {
         chats: chats.map(c => ({
             id: c.id,
@@ -442,8 +457,43 @@ async function getChats(query: Record<string, string>) {
             planDurationDays: c.planDurationDays,
             wordCount: c.wordOrder.length,
             introducedCount: introducedMap.get(c.id) ?? 0,
+            ownWordCount: ownMap.get(c.id) ?? 0,
             createdAt: c.createdAt,
         })),
+        total,
+        pages: Math.ceil(total / take),
+    };
+}
+
+// A chat's own words are its 'memo' messages: added with /new or through the add-words link.
+async function getChatWords(chatId: string, query: Record<string, string>) {
+    const prisma = resolve(PrismaClient);
+    const take = 50;
+    const page = Math.max(1, +(query.page ?? 1) || 1);
+    const search = query.search?.trim();
+    const where = {
+        chatId, kind: 'memo', deleted: false,
+        ...(search ? {OR: [
+            {content: {contains: search, mode: 'insensitive' as const}},
+            {details: {contains: search, mode: 'insensitive' as const}},
+        ]} : {}),
+    };
+    const [words, total] = await Promise.all([
+        prisma.message.findMany({
+            where, orderBy: {number: 'desc'}, take, skip: (page - 1) * take,
+            select: {id: true, number: true, content: true, details: true, createdAt: true, next: true, invokeCounter: true, dates: true},
+        }),
+        prisma.message.count({where}),
+    ]);
+    return {
+        words: words.map(w => {
+            let steps = 0;
+            try { steps = JSON.parse(w.dates).length; } catch {}
+            return {
+                id: w.id, number: w.number, word: w.content, description: w.details,
+                createdAt: w.createdAt, next: w.next, sent: w.invokeCounter, steps,
+            };
+        }),
         total,
         pages: Math.ceil(total / take),
     };
@@ -760,7 +810,20 @@ const adminHTML = `<!DOCTYPE html>
       <button onclick="closeTimetable()">&laquo; Back to chats</button>
       <div id="timetableTitle"></div>
     </div>
+    <div class="tabs">
+      <button id="chattab-timetable" class="active" onclick="showChatTab('timetable')">Timetable</button>
+      <button id="chattab-words" onclick="showChatTab('words')">Words</button>
+    </div>
     <div id="timetableContent"></div>
+    <div id="chatWordsPage" style="display:none">
+      <div class="search-bar">
+        <input type="text" id="chatWordSearch" placeholder="Search this chat's words..." />
+        <button onclick="doChatWordSearch()">Search</button>
+      </div>
+      <div id="chatWordStats" class="stats"></div>
+      <div id="chatWordContent"></div>
+      <div id="chatWordPager" class="pagination"></div>
+    </div>
   </div>
 </div>
 
@@ -1211,9 +1274,10 @@ function createChatRow(c) {
   const planInfo = c.planDurationDays
     ? c.introducedCount + '/' + c.wordCount + ' words introduced &middot; ' + c.planDurationDays + 'd plan'
     : 'no plan yet';
+  const ownInfo = c.ownWordCount ? ' &middot; ' + c.ownWordCount + ' own word' + (c.ownWordCount > 1 ? 's' : '') : '';
   row.innerHTML =
     '<span class="chat-name">' + esc(c.username || c.id) + '</span>' +
-    '<span class="chat-meta">' + esc(c.userId || '') + ' &middot; ' + planInfo + '</span>' +
+    '<span class="chat-meta">' + esc(c.userId || '') + ' &middot; ' + planInfo + ownInfo + '</span>' +
     (c.isPaused ? '<span class="badge badge-cache badge-paused">paused</span>' : '') +
     (c.level ? '<span class="badge badge-level">' + esc(c.level) + '</span>' : '');
   return row;
@@ -1221,7 +1285,107 @@ function createChatRow(c) {
 
 // ---- timetable ----
 
+let currentChatId = null;
+let chatWordsLoadedFor = null;
+let currentChatWordPage = 1;
+let currentChatWordSearch = '';
+
+function showChatTab(tab) {
+  document.getElementById('chattab-timetable').classList.toggle('active', tab === 'timetable');
+  document.getElementById('chattab-words').classList.toggle('active', tab === 'words');
+  document.getElementById('timetableContent').style.display = tab === 'timetable' ? '' : 'none';
+  document.getElementById('chatWordsPage').style.display = tab === 'words' ? '' : 'none';
+  if (tab === 'words' && chatWordsLoadedFor !== currentChatId) {
+    chatWordsLoadedFor = currentChatId;
+    currentChatWordPage = 1;
+    currentChatWordSearch = '';
+    document.getElementById('chatWordSearch').value = '';
+    loadChatWords();
+  }
+}
+
+document.getElementById('chatWordSearch').addEventListener('keydown', e => { if (e.key === 'Enter') doChatWordSearch(); });
+
+function doChatWordSearch() {
+  currentChatWordSearch = document.getElementById('chatWordSearch').value.trim();
+  currentChatWordPage = 1;
+  loadChatWords();
+}
+
+// Entries from the add-words link are stored HTML-escaped (they are sent as Telegram HTML);
+// decode them so esc() doesn't show the entities.
+function unentity(s) {
+  return (s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+}
+
+function fmtDate(d) {
+  return d ? new Date(d).toLocaleString(undefined, {year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+}
+
+async function loadChatWords() {
+  const chatId = currentChatId;
+  const content = document.getElementById('chatWordContent');
+  const pager = document.getElementById('chatWordPager');
+  const stats = document.getElementById('chatWordStats');
+  content.innerHTML = '<div class="loading-text">Loading...</div>';
+  pager.innerHTML = '';
+  stats.textContent = '';
+  try {
+    const params = new URLSearchParams({page: currentChatWordPage});
+    if (currentChatWordSearch) params.set('search', currentChatWordSearch);
+    const data = await api('/chats/' + encodeURIComponent(chatId) + '/words?' + params);
+    if (chatId !== currentChatId) return;
+    stats.textContent = data.total + ' words total' + (currentChatWordSearch ? ' matching "' + currentChatWordSearch + '"' : '');
+    if (!data.words.length) {
+      content.innerHTML = '<div class="empty">No words found.</div>';
+      return;
+    }
+    content.innerHTML = '<div class="word-grid" id="chatWordGrid"></div>';
+    const grid = document.getElementById('chatWordGrid');
+    data.words.forEach(w => grid.appendChild(createChatWordCard(w)));
+    renderChatWordPager(data.pages);
+  } catch (e) {
+    content.innerHTML = '<div class="error">Failed to load: ' + esc(e.message) + '</div>';
+  }
+}
+
+function createChatWordCard(w) {
+  const card = document.createElement('div');
+  card.className = 'word-card';
+  const done = w.steps && w.sent >= w.steps;
+  const badges =
+    '<span class="badge badge-level">#' + w.number + '</span>' +
+    '<span class="badge badge-type">added ' + esc(fmtDate(w.createdAt)) + '</span>' +
+    '<span class="badge badge-cache ' + (w.sent ? 'yes' : '') + '">sent: ' + w.sent + (w.steps ? '/' + w.steps : '') + '</span>' +
+    (done ? '<span class="badge badge-cache yes">done</span>'
+          : w.next ? '<span class="badge badge-cache">next: ' + esc(fmtDate(w.next)) + '</span>' : '');
+  card.innerHTML =
+    '<div class="card-header">' +
+      '<span class="word-title">' + esc(unentity(w.word)) + '</span>' +
+      '<span class="word-desc">' + esc(unentity(w.description)) + '</span>' +
+      '<div class="word-meta">' + badges + '</div>' +
+    '</div>';
+  return card;
+}
+
+function renderChatWordPager(pages) {
+  const pager = document.getElementById('chatWordPager');
+  if (pages <= 1) { pager.innerHTML = ''; return; }
+  let html = '<button onclick="goChatWordPage(' + Math.max(1, currentChatWordPage - 1) + ')"' + (currentChatWordPage <= 1 ? ' disabled' : '') + '>&laquo;</button>';
+  const start = Math.max(1, currentChatWordPage - 3);
+  const end = Math.min(pages, currentChatWordPage + 3);
+  for (let i = start; i <= end; i++) {
+    html += '<button onclick="goChatWordPage(' + i + ')"' + (i === currentChatWordPage ? ' class="active"' : '') + '>' + i + '</button>';
+  }
+  html += '<button onclick="goChatWordPage(' + Math.min(pages, currentChatWordPage + 1) + ')"' + (currentChatWordPage >= pages ? ' disabled' : '') + '>&raquo;</button>';
+  pager.innerHTML = html;
+}
+
+function goChatWordPage(p) { currentChatWordPage = p; loadChatWords(); }
+
 async function openTimetable(chatId, title) {
+  currentChatId = chatId;
+  showChatTab('timetable');
   document.getElementById('chatsList').style.display = 'none';
   const view = document.getElementById('timetableView');
   view.style.display = '';

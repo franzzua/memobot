@@ -3,7 +3,8 @@ import {di} from "@cmmn/core";
 import {Logger} from "./logger/logger";
 import {ConsoleLogger} from "./logger/console.logger";
 import process from "node:process";
-import {getDuelDeps, init, telegram} from "./functions/telegram";
+import {addDeps, getDuelDeps, init, telegram} from "./functions/telegram";
+import {ADD_PATH, handleAddRequest} from "./addLink/api";
 import {DUEL_PATH, handleDuelRequest} from "./duel/api";
 import {seedData} from "../prisma/seed";
 import {registerAdminRoutes} from "./api/admin";
@@ -28,6 +29,14 @@ async function initApp() {
             },
         });
     }
+    // Public "add words" link.
+    app.route({
+        method: ['GET', 'POST', 'OPTIONS'],
+        url: ADD_PATH + '/*',
+        handler: async (req: any, res: any) => {
+            await handleAddRequest({path: req.url.split('?')[0], method: req.method, body: req.body}, res.raw, addDeps);
+        },
+    });
     app.all('/*', (req, res) => {
         return telegram({
             body: req.body,

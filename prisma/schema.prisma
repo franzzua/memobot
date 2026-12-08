@@ -26,6 +26,7 @@ model Chat {
   planStart         DateTime?
   planDurationDays  Int?
   wordOrder         String[]  @default([])
+  addToken          String?   @unique
 }
 
 model Message {

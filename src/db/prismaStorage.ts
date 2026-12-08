@@ -8,6 +8,7 @@ import {resolve, singleton} from "@cmmn/core";
 import type { Chat } from "../types";
 import { ChatState } from "../types";
 import {Logger} from "../logger/logger";
+import {newAddToken} from "../addLink/api";
 
 type ChatEntity = Chat & Task & {
     isPaused: boolean;
@@ -238,6 +239,24 @@ export class PrismaStorage extends DataStore {
             where: { chatId_id: { chatId: taskId, id } },
             data: data,
         });
+    }
+
+    /** The chat's public add-words token, created on first use; `reset` replaces it. */
+    @Logger.measure
+    async getAddToken(chatId: string, reset = false): Promise<string> {
+        if (!reset) {
+            const chat = await this.prisma.chat.findUnique({where: {id: chatId}, select: {addToken: true}});
+            if (chat?.addToken) return chat.addToken;
+        }
+        const addToken = newAddToken();
+        await this.prisma.chat.update({where: {id: chatId}, data: {addToken}});
+        return addToken;
+    }
+
+    @Logger.measure
+    async getChatByAddToken(addToken: string): Promise<string | null> {
+        const chat = await this.prisma.chat.findUnique({where: {addToken}, select: {id: true}});
+        return chat?.id ?? null;
     }
 
     @Logger.measure
